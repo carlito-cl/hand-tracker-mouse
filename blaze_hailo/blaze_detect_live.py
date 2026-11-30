@@ -83,6 +83,13 @@ ap.add_argument('-w', '--withoutview', default=False, action='store_true', help=
 ap.add_argument('-z', '--profilelog' , default=False, action='store_true', help="Enable Profile Log (Latency). Default is off")
 ap.add_argument('-y', '--profileview', default=False, action='store_true', help="Enable Profile View (Latency). Default is off")
 ap.add_argument('-f', '--fps'        , default=False, action='store_true', help="Enable FPS display. Default is off")
+ap.add_argument('--mouse'            , default=False, action='store_true', help="Drive the Wayland pointer from the hand (palm moves, thumb+index = left click, thumb+middle = right click)")
+ap.add_argument('--no-mirror-mouse'  , default=False, action='store_true', help="Do not mirror x for pointer motion. Default is mirrored (selfie style)")
+ap.add_argument('--rect'             , type=float, nargs=4, default=[0.2,0.15,0.8,0.75], metavar=('X0','Y0','X1','Y1'), help="Camera sub-rectangle (fractions of the frame) mapped to the whole screen")
+ap.add_argument('--pinch-down'       , type=float, default=0.35, help="Pinch starts below this thumb-to-fingertip / palm-size ratio")
+ap.add_argument('--pinch-up'         , type=float, default=0.55, help="Pinch ends above this ratio")
+ap.add_argument('--tau'              , type=float, default=0.06, help="Pointer smoothing time constant in seconds")
+ap.add_argument('--trace'            , default=False, action='store_true', help="With --mouse: print palm position and pinch ratios twice a second (for tuning)")
 
 args = ap.parse_args()  
   
@@ -291,6 +298,49 @@ output = []
 
 frame_count = 0
 
+#
+# Mouse control (optional): hand landmarks -> GestureEngine -> Wayland virtual pointer
+#
+import atexit
+import signal
+
+engine = None
+mouse_sink = None
+stop_flag = False
+
+def _stop(signum, frame_):
+    global stop_flag
+    stop_flag = True
+    print("[INFO] stop requested (signal %d)" % signum)
+
+def _mouse_cleanup():
+    # Runs on every exit path, including uncaught exceptions: never leave a button held.
+    global engine, mouse_sink
+    if engine is not None:
+        engine.release_all()
+        engine = None
+    if mouse_sink is not None:
+        try:
+            mouse_sink.close()
+        except Exception:
+            pass
+        mouse_sink = None
+
+signal.signal(signal.SIGINT, _stop)
+signal.signal(signal.SIGTERM, _stop)
+
+if args.mouse:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    from handmouse.gestures import Config, GestureEngine
+    from handmouse.sinks import WaylandSink
+    mouse_sink = WaylandSink()   # raises here, before the loop, if the compositor lacks the protocol
+    engine = GestureEngine(Config(mirror=not args.no_mirror_mouse, rect=tuple(args.rect),
+                                  pinch_down=args.pinch_down, pinch_up=args.pinch_up,
+                                  tau_s=args.tau), mouse_sink)
+    atexit.register(_mouse_cleanup)
+    print("[INFO] mouse control ON (Wayland virtual pointer), rect=", args.rect,
+          " mirror=", not args.no_mirror_mouse)
+
 # init the real-time FPS counter
 rt_fps_count = 0
 rt_fps_time = cv2.getTickCount()
@@ -300,7 +350,7 @@ rt_fps_message = "FPS: {0:.2f}".format(rt_fps)
 rt_fps_x = int(10*scale)
 rt_fps_y = int((frame_height-10)*scale)
 
-while True:
+while not stop_flag:
     # init the real-time FPS counter
     if rt_fps_count == 0:
         rt_fps_time = cv2.getTickCount()
@@ -458,6 +508,21 @@ while True:
                 start = timer() 
                 landmarks = blaze_landmark.denormalize_landmarks(normalized_landmarks, roi_affine)
 
+                if engine is not None:
+                    # most confident hand drives the pointer; landmarks are in frame pixels
+                    best = int(np.argmax(np.ravel(flags)))
+                    # pressing 'h' flips the frame itself, so flip the pointer mapping back
+                    engine.cfg.mirror = (not args.no_mirror_mouse) != bMirrorImage
+                    _lm = landmarks[best][:, :2] / np.array([frame_width, frame_height])
+                    engine.update(time.monotonic(), _lm, float(np.ravel(flags)[best]))
+                    if args.trace and frame_count % 15 == 0:
+                        _palm = np.linalg.norm(_lm[0] - _lm[9])
+                        print("[TRACE] score=%.2f  palm_px=(%.0f,%.0f)  idx_tip_px=(%.0f,%.0f)  pinch_left=%.2f  pinch_right=%.2f" % (
+                              float(np.ravel(flags)[best]),
+                              _lm[[0,5,9,13,17],0].mean()*frame_width, _lm[[0,5,9,13,17],1].mean()*frame_height,
+                              _lm[8,0]*frame_width, _lm[8,1]*frame_height,
+                              np.linalg.norm(_lm[4]-_lm[8])/_palm, np.linalg.norm(_lm[4]-_lm[12])/_palm))
+
                 if bShowLandmarks:
                     for i in range(len(flags)):
                         landmark, flag = landmarks[i], flags[i]
@@ -482,6 +547,8 @@ while True:
                 if bShowDetection:
                     draw_detections(output,detections)
                 profile_annotate = timer()-start
+            elif engine is not None:
+                engine.update(time.monotonic(), None, 0.0)   # no hand: starts the release grace timer
 
             if bShowDebugImage:
                 if debug_img.shape[0] == debug_img.shape[1]:
@@ -650,7 +717,9 @@ while True:
             cv2.imwrite(os.path.join(output_dir,filename),profile_performance_chart)
             
 
-    if bStep == True:
+    if not bViewOutput:
+        key = -1   # headless: no window, so no blocking keyboard wait; stop with Ctrl-C / SIGTERM
+    elif bStep == True:
         key = cv2.waitKey(0)
     elif bPause == True:
         key = cv2.waitKey(0)
@@ -741,5 +810,11 @@ while True:
         rt_fps_count = 0
 
 # Cleanup
+print("[INFO] stopping")
+_mouse_cleanup()
+try:
+    cap.release()
+except Exception:
+    pass
 f_profile_csv.close()
 cv2.destroyAllWindows()
